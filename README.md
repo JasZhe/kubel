@@ -21,7 +21,7 @@ We now support managing pretty much any resource!
 - delete a resource
 - tail container logs (possibly with `-f` follow flag)
 - copy container log command to clipboard
-- port forward a pod to your localhost
+- port forward a pod or service to your localhost
 - exec into a pod using tramp
 - quick run shell-command
 - discover and launch installed kubectl plugins
@@ -219,7 +219,7 @@ C-c C-r => toggle automatic refresh
 C-c C-a => toggle all namespaces
 k => delete popup
 r => see the rollout history for resource
-p => port forward pod
+p => port forward pod or service
 l => log popup
 e => exec popup
 j => restart deployment using kubectl rollout restart
@@ -260,6 +260,14 @@ selected deployments. The previous `kubel-jab-deployment` function remains an
 alias for `kubel-restart-deployment`. There is no need to inject a dummy environment
 variable or label to initiate a restart. Completion of the command means the
 restart was requested; use automatic refresh to follow pod progress.
+
+## Port forwarding
+
+In the services view, `p` forwards the service at point (for example,
+`service/my-proxy` with ports `8080:80`). In the pods view it forwards the pod
+at point; other resource views prompt for a pod. The selected row's namespace
+is used, including in the all-namespaces view. Service remote ports can be
+numbers or names, such as `8080:http`.
 
 ## Customize
 

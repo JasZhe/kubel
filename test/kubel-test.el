@@ -447,6 +447,58 @@ does not accept `--selector' at all."
       (kill-buffer first)
       (kill-buffer second))))
 
+(ert-deftest kubel--test-port-forward-service-at-point ()
+  "Service aliases target the selected service in its own namespace."
+  (dolist (resource '("services" "Services" "service" "svc"))
+    (with-temp-buffer
+      (kubel-mode)
+      (setq kubel-context "ctx" kubel-namespace "default"
+            kubel-all-namespaces t kubel-resource resource)
+      (kubel--render-list
+       (concat "NAMESPACE              NAME           TYPE\n"
+               "envoy-gateway-system   proxy          ClusterIP\n"))
+      (goto-char (point-min))
+      (let (command)
+        (cl-letf (((symbol-function 'kubel--select-resource)
+                   (lambda (&rest _) (error "Unexpected pod selection")))
+                  ((symbol-function 'kubel--exec-async)
+                   (lambda (_name args &rest _)
+                     (setq command (append (kubel--get-context-namespace) args)))))
+          (kubel-port-forward-pod "8080:80")
+          (should (equal command '("--context" "ctx" "-n" "envoy-gateway-system"
+                                   "port-forward" "service/proxy" "8080:80")))
+          (kubel-port-forward-pod "8080:http")
+          (should (equal (last command 3)
+                         '("port-forward" "service/proxy" "8080:http"))))))))
+
+(ert-deftest kubel--test-port-forward-pod-and-fallback ()
+  "Pod views use point and other views retain the pod picker."
+  (dolist (resource '("pods" "deployments"))
+    (with-temp-buffer
+      (kubel-mode)
+      (setq kubel-resource resource)
+      (let (command selected)
+        (cl-letf (((symbol-function 'kubel--get-resource-under-cursor)
+                   (lambda () "pod-at-point"))
+                  ((symbol-function 'kubel--select-resource)
+                   (lambda (kind) (setq selected kind) "chosen-pod"))
+                  ((symbol-function 'kubel--exec-async)
+                   (lambda (_name args &rest _) (setq command args))))
+          (kubel-port-forward-pod "3000")
+          (should (equal command
+                         (list "port-forward"
+                               (if (equal resource "pods") "pod-at-point" "chosen-pod")
+                               "3000:3000")))
+          (should (equal selected (unless (equal resource "pods") "Pods"))))))))
+
+(ert-deftest kubel--test-port-forward-service-requires-row ()
+  (with-temp-buffer
+    (kubel-mode)
+    (setq kubel-resource "services")
+    (cl-letf (((symbol-function 'kubel--exec-async)
+               (lambda (&rest _) (ert-fail "Unexpected port forward"))))
+      (should-error (kubel-port-forward-pod "8080:80") :type 'user-error))))
+
 ;; (ert "kubel--test-.*")
 
 (provide 'kubel-test)

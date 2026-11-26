@@ -75,7 +75,7 @@
 ;; C-c C-a => toggle all namespaces
 ;; k => delete popup
 ;; r => see the rollout history for resource
-;; p => port forward pod
+;; p => port forward pod or service
 ;; l => log popup
 ;; e => exec popup
 ;; j => restart deployment
@@ -1632,16 +1632,21 @@ cached names or history.  Namespace and label caches are unaffected."
          '("yaml" "json" "wide" "custom-columns="))))
 
 (defun kubel-port-forward-pod (p)
-  "Port forward a pod to your local machine.
+  "Port forward the pod or service at point to your local machine.
+In other resource views, prompt for a pod.
 
-P can be a single number or a localhost:container port pair."
+P can be a single number or a localhost:remote port pair.  For a service,
+the remote port is its service port or port name."
   (interactive "sPort: ")
   (let* ((port (if (string-match-p ":" p) p (format "%s:%s" p p)))
-         (pod (if (kubel--is-pod-view)
-                  (kubel--get-resource-under-cursor)
-                (kubel--select-resource "Pods")))
-         (process-name (format "kubel - port-forward - %s:%s" pod port)))
-    (kubel--exec-async process-name (list "port-forward" pod port))))
+         (target (cond
+                  ((member (downcase kubel-resource) '("services" "service" "svc"))
+                   (concat "service/" (kubel--get-resource-under-cursor)))
+                  ((kubel--is-pod-view)
+                   (kubel--get-resource-under-cursor))
+                  (t (kubel--select-resource "Pods"))))
+         (process-name (format "kubel - port-forward - %s:%s" target port)))
+    (kubel--exec-async process-name (list "port-forward" target port))))
 
 (defvar kubel--tramp-method-cache nil
   "Alist mapping (context . namespace) to TRAMP method names.
