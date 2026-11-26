@@ -4,6 +4,7 @@
   '(transient dash yaml-mode s evil))
 
 (defun make-init ()
+  (add-to-list 'load-path default-directory)
   (add-to-list 'package-archives '("melpa" . "https://melpa.org/packages/") t)
   (package-initialize))
 
@@ -21,6 +22,8 @@
   (load-file "/kubel/test/kubel-namespace-test.el")
   (load-file "/kubel/test/kubel-resource-test.el")
   (load-file "/kubel/test/kubel-plugin-test.el")
+  (load-file "/kubel/test/kubel-capabilities-test.el")
+  (load-file "/kubel/test/kubel-object-actions-test.el")
   (load-file "/kubel/kubel-evil.el")
   (load-file "/kubel/test/kubel-evil-test.el")
   (ert-run-tests-batch-and-exit))

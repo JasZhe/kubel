@@ -17,7 +17,7 @@ steps: &steps
     - run:
         name: Compile
         command: |
-          emacs -Q --batch -l .circleci/make.el --funcall make-compile kubel.el
+          emacs -Q --batch -l .circleci/make.el --funcall make-compile kubel-capabilities.el kubel-object-actions.el kubel.el
 
     - run:
         name: Lint

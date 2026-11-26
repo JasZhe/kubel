@@ -81,19 +81,19 @@
   "Kubel Evil Menu"
   [["Actions"
     ;; global
-    ("RET" "Resource details" kubel-describe-popup)
+    ("RET" "Resource details" kubel-describe-popup :inapt-if (lambda () (not (kubel--action-enabled-p 'details))))
     ("X" "Quick edit" kubel-quick-edit)
     ("g" "Refresh" kubel-refresh)
     ("G" "Auto refresh" kubel-auto-refresh-mode)
     ("A" "All namespaces" kubel-toggle-all-namespaces)
-    ("d" "Delete" kubel-delete-popup) ;; can't use k here
-    ("r" "Rollout" kubel-rollout-history)]
+    ("d" "Delete" kubel-delete-popup :inapt-if (lambda () (not (kubel--action-enabled-p 'delete)))) ;; can't use k here
+    ("r" "Rollout" kubel-rollout-history :inapt-if (lambda () (not (kubel--action-enabled-p 'history))))]
    ["" ;; based on current view
-    ("p" "Port forward" kubel-port-forward-pod)
-    ("l" "Logs" kubel-log-popup)
+    ("p" "Port forward" kubel-port-forward-pod :inapt-if (lambda () (not (kubel--action-enabled-p 'port-forward))))
+    ("l" "Logs" kubel-log-popup :inapt-if (lambda () (not (kubel--action-enabled-p 'logs))))
     ("x" "Exec" kubel-exec-popup)
-    ("a" "Restart deployment" kubel-restart-deployment) ;; can't use j here
-    ("S" "Scale replicas" kubel-scale-replicas)]
+    ("a" "Restart workload" kubel-restart-deployment :inapt-if (lambda () (not (kubel--action-enabled-p 'restart)))) ;; can't use j here
+    ("S" "Scale replicas" kubel-scale-replicas :inapt-if (lambda () (not (kubel--action-enabled-p 'scale))))]
    ["Settings"
     ("C" "Set context" kubel-set-context)
     ("n" "Set namespace" kubel-set-namespace)
@@ -112,7 +112,12 @@
    ["Utilities"
     ("c" "Copy to clipboad..." kubel-copy-popup)
     ("$" "Show Process buffer" kubel-show-process-buffer)
-    ("P" "Run kubectl plugin" kubel-run-plugin)]])
+    ("P" "Run kubectl plugin" kubel-run-plugin)
+    ("i" "Inspect capabilities" kubel-inspect-capabilities)
+    ("o" "Ad hoc object command" kubel-run-object-command)]]
+  (interactive)
+  (kubel--refresh-capabilities)
+  (transient-setup 'kubel-evil-help-popup))
 
 (evil-set-initial-state 'kubel-mode 'motion)
 
@@ -144,6 +149,8 @@
   (kbd "q") #'kill-current-buffer
   (kbd "C-c C-p") #'kubel-show-process-buffer
   (kbd "P") #'kubel-run-plugin
+  (kbd "C-c i") #'kubel-inspect-capabilities
+  (kbd "C-c o") #'kubel-run-object-command
   (kbd "p") #'kubel-port-forward-pod
   (kbd "l") #'kubel-log-popup
   (kbd "c") #'kubel-copy-popup

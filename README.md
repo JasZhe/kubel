@@ -263,11 +263,94 @@ restart was requested; use automatic refresh to follow pod progress.
 
 ## Port forwarding
 
-In the services view, `p` forwards the service at point (for example,
-`service/my-proxy` with ports `8080:80`). In the pods view it forwards the pod
-at point; other resource views prompt for a pod. The selected row's namespace
-is used, including in the all-namespaces view. Service remote ports can be
-numbers or names, such as `8080:http`.
+Object actions use a shared `TYPE/NAME` target from the selected row, retaining
+its namespace in all-namespaces views. This applies to get/describe, delete,
+scale, rollout history/restart, logs (including copied commands), and port forwarding.
+Kubectl validates which resource types each command supports.
+
+For example, `p` on a service forwards `services/my-proxy` with ports `8080:80`
+or `8080:http`; on a deployment it forwards `deployments/my-app`.
+Logs on workloads let kubectl choose a pod and its default container. Pod views
+retain container selection and marked objects are processed individually.
+Explicit init-container selection outside pod views still prompts for a pod.
+File browsing and shell actions use TRAMP and continue to select a concrete pod.
+
+## Object action capabilities
+
+Open the help menu (`h` or `?`; the Evil help menu works too) to start background
+capability discovery. Reopen it after discovery completes to see unsupported
+actions disabled. Direct keybindings also reject actions known to be unsupported.
+Discovery does not block the menu or your command. Until metadata is available,
+actions remain usable and kubectl reports any unsupported operation.
+
+Kubel caches API verbs, aliases, API groups, scope and subresources per execution
+configuration/context. It reads `api-resources -o wide`, then the current view's
+API group/version discovery endpoint. Discovery runs on menu opening, not every
+resource-list refresh, using the existing resource cache TTL, retry delay and
+request timeout settings. Run `M-x kubel-refresh-capabilities` to force a refresh.
+Switching resource views may require reopening the menu to discover that group's
+subresources. Unknown or expired metadata never disables an action.
+
+Details/edit/delete use advertised API verbs. Scaling uses `/scale`, so custom
+resources exposing a writable scale subresource gain the scale action too.
+Logs, port forwarding and rollouts also use explicit kubectl resource support
+rules; the API does not describe these client conveniences completely. Workload
+logs and forwarding let kubectl select a pod. TRAMP shell/file actions retain
+their existing concrete-pod selection.
+
+**Limited permissions:** capability discovery is not an authorization check.
+It does not list namespaces or read workload objects, and respects the existing
+execution context, KUBECONFIG and remote environment. Denied or unavailable
+discovery leaves unknown actions available, with retries delayed. An enabled
+action can still be forbidden to your user; the API server enforces permissions.
+No SelfSubjectAccessReview requests are added. Namespace-list policy is unchanged.
+Set `(setq kubel-capability-checks nil)` to disable these queries and guards while
+trying the feature. Kubectl plugin launching is unchanged.
+
+## Inspect capabilities and run ad hoc commands
+
+Press `C-c i` or choose **Inspect capabilities** (`i`) in the help menu.
+The read-only view shows the selected type's aliases, scope, API verbs,
+subresources and their verbs, object API path, and known Kubel action states.
+Unfamiliar verbs and subresources are included, even without a registered action.
+Cached information appears immediately; open inspectors update when background
+discovery finishes, without polling. `g` forces discovery, `a` prepares a command,
+and `q` closes the view. Standard scrolling and `n`/`p` work in the inspector.
+Discovery failures are shown as unknown/unavailable, and ad hoc commands remain
+available when capability checks are disabled or discovery is denied.
+
+Press `C-c o`, choose **Ad hoc object command** (`o`) from the help menu, or press
+`a` in the inspector. Select either:
+
+- **Kubectl command**: enter a command without the `kubectl` executable prefix.
+  For example, `get {target} -o yaml`, `patch {target} --type=merge -p '{"spec":{"enabled":true}}'`,
+  or `get --raw '{path}/scale'` when that subresource is advertised.
+- **Kubectl plugin**: choose an installed plugin and enter its arguments using
+  the existing help and completion UI. On a CNPG **Cluster** row, choose `cnpg`
+  and enter `destroy {name} 1`. No Lisp registration is required.
+
+Both workflows expand `{target}` (type/name), `{name}`, `{type}`, `{namespace}`,
+`{context}` and `{path}` (the object's API endpoint). `P` also captures the row
+and supports these placeholders in plugin arguments. The plugin help window
+shows the captured target. Unavailable placeholder values produce an error;
+`{path}` requires discovered metadata and an explicit namespace for namespaced
+resources. Add a subresource suffix to `{path}` when preparing a raw request.
+The server does not advertise arbitrary CLI syntax or request bodies, so use
+plugin help or provide the intended kubectl command yourself.
+
+Kubel captures the object, namespace, context, executable and execution environment
+before discovery or prompts; a subsequent refresh or cursor change does not
+retarget the command. Kubectl commands inherit the captured context and namespace
+unless explicitly overridden. Plugins inherit scope flags only when advertised
+in their help, as before. Commands are tokenized into argv; shell substitution,
+pipes and redirection are not evaluated. Placeholders expand after tokenization,
+so values cannot create additional arguments. The complete expanded command is
+shown for confirmation, and its output runs asynchronously. Command templates
+are retained in `kubel-object-command-history` for minibuffer history navigation.
+
+For an existing Emacs session, reload `kubel-capabilities.el`, then `kubel.el`
+(and `kubel-evil.el` if enabled); the new module loads automatically from the
+checkout on your load path. Restarting Emacs also loads the changes.
 
 ## Customize
 

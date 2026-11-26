@@ -266,14 +266,14 @@ does not accept `--selector' at all."
                        (set-buffer output))))
             (kubel-delete-resource)
             (should (equal (nreverse commands)
-                           '(("--context" "ctx" "-n" "alpha" "delete" "deployments" "same")
-                             ("--context" "ctx" "-n" "beta" "delete" "deployments" "same"))))
+                           '(("--context" "ctx" "-n" "alpha" "delete" "deployments/same")
+                             ("--context" "ctx" "-n" "beta" "delete" "deployments/same"))))
             (setq commands nil)
             (set-buffer origin)
             (kubel-restart-deployment)
             (should (equal (nreverse commands)
-                           '(("--context" "ctx" "-n" "alpha" "rollout" "restart" "deployment/same")
-                             ("--context" "ctx" "-n" "beta" "rollout" "restart" "deployment/same"))))
+                           '(("--context" "ctx" "-n" "alpha" "rollout" "restart" "deployments/same")
+                             ("--context" "ctx" "-n" "beta" "rollout" "restart" "deployments/same"))))
             (should (eq (indirect-function 'kubel-jab-deployment)
                         (symbol-function 'kubel-restart-deployment))))
         (kill-buffer output)))))
@@ -465,14 +465,14 @@ does not accept `--selector' at all."
                    (lambda (_name args &rest _)
                      (setq command (append (kubel--get-context-namespace) args)))))
           (kubel-port-forward-pod "8080:80")
-          (should (equal command '("--context" "ctx" "-n" "envoy-gateway-system"
-                                   "port-forward" "service/proxy" "8080:80")))
+          (should (equal command (list "--context" "ctx" "-n" "envoy-gateway-system"
+                                   "port-forward" (concat (downcase resource) "/proxy") "8080:80")))
           (kubel-port-forward-pod "8080:http")
           (should (equal (last command 3)
-                         '("port-forward" "service/proxy" "8080:http"))))))))
+                         (list "port-forward" (concat (downcase resource) "/proxy") "8080:http"))))))))
 
-(ert-deftest kubel--test-port-forward-pod-and-fallback ()
-  "Pod views use point and other views retain the pod picker."
+(ert-deftest kubel--test-port-forward-generic-target ()
+  "All object views forward at point without a pod picker."
   (dolist (resource '("pods" "deployments"))
     (with-temp-buffer
       (kubel-mode)
@@ -481,15 +481,15 @@ does not accept `--selector' at all."
         (cl-letf (((symbol-function 'kubel--get-resource-under-cursor)
                    (lambda () "pod-at-point"))
                   ((symbol-function 'kubel--select-resource)
-                   (lambda (kind) (setq selected kind) "chosen-pod"))
+                   (lambda (&rest _) (setq selected t) (error "Unexpected pod picker")))
                   ((symbol-function 'kubel--exec-async)
                    (lambda (_name args &rest _) (setq command args))))
           (kubel-port-forward-pod "3000")
           (should (equal command
                          (list "port-forward"
-                               (if (equal resource "pods") "pod-at-point" "chosen-pod")
+                               (concat resource "/pod-at-point")
                                "3000:3000")))
-          (should (equal selected (unless (equal resource "pods") "Pods"))))))))
+          (should-not selected))))))
 
 (ert-deftest kubel--test-port-forward-service-requires-row ()
   (with-temp-buffer
@@ -498,6 +498,45 @@ does not accept `--selector' at all."
     (cl-letf (((symbol-function 'kubel--exec-async)
                (lambda (&rest _) (ert-fail "Unexpected port forward"))))
       (should-error (kubel-port-forward-pod "8080:80") :type 'user-error))))
+
+(ert-deftest kubel--test-generic-target-preserves-api-group ()
+  (let ((kubel-resource "clusters.postgresql.cnpg.io"))
+    (should (equal (kubel--resource-target "matrix-db")
+                   "clusters.postgresql.cnpg.io/matrix-db"))))
+
+(ert-deftest kubel--test-workload-logs-use-target-and-row-namespace ()
+  (with-temp-buffer
+    (kubel-mode)
+    (setq kubel-context "ctx" kubel-namespace "default"
+          kubel-resource "deployments.apps" kubel-all-namespaces t
+          kubel--selected-items '(("alpha" . "app") ("beta" . "app")))
+    (let (commands)
+      (cl-letf (((symbol-function 'kubel--get-containers)
+                 (lambda (&rest _) (error "Unexpected container lookup")))
+                ((symbol-function 'kubel--select-resource)
+                 (lambda (&rest _) (error "Unexpected pod picker")))
+                ((symbol-function 'kubel--exec-async)
+                 (lambda (_name args &rest _)
+                   (push (append (kubel--get-context-namespace) args) commands))))
+        (kubel-get-pod-logs '("--tail=20"))
+        (should (equal (nreverse commands)
+                       '(("--context" "ctx" "-n" "alpha" "logs" "deployments.apps/app" "--tail=20")
+                         ("--context" "ctx" "-n" "beta" "logs" "deployments.apps/app" "--tail=20"))))))))
+
+(ert-deftest kubel--test-pod-logs-preserve-container-selection ()
+  (with-temp-buffer
+    (kubel-mode)
+    (setq kubel-resource "pods" kubel--selected-items '("app"))
+    (let (command)
+      (cl-letf (((symbol-function 'kubel--get-containers)
+                 (lambda (name type)
+                   (should (equal name "app"))
+                   (should (equal type "initContainers"))
+                   '("setup")))
+                ((symbol-function 'kubel--exec-async)
+                 (lambda (_name args &rest _) (setq command args))))
+        (kubel-get-pod-logs '("--tail=20") "initContainers")
+        (should (equal command '("logs" "pods/app" "--tail=20" "-c" "setup")))))))
 
 ;; (ert "kubel--test-.*")
 

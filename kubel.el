@@ -117,6 +117,9 @@
 (defgroup kubel nil "Customisation group for kubel."
   :group 'extensions)
 
+(require 'kubel-capabilities)
+(require 'kubel-object-actions)
+
 (defconst kubel--list-sort-key
   '("NAME" . nil)
   "Sort table on this key.")
@@ -794,6 +797,15 @@ COMMAND, when non-nil, is the complete argv, without automatic kubectl flags."
     (unless id (user-error "No resource at point"))
     (string-remove-suffix " (default)" (if (consp id) (cdr id) id))))
 
+(defun kubel--resource-target (&optional name type)
+  "Return a kubectl TYPE/NAME target, defaulting to the object at point.
+Preserve API group suffixes in TYPE and exclude the row's namespace."
+  (format "%s/%s"
+          (or (plist-get (and kubel-capability-checks
+                              (kubel--capability-resource type)) :resource)
+              (downcase (or type kubel-resource)))
+          (or name (kubel--get-resource-under-cursor))))
+
 (defvar kubel--namespace-override nil
   "Namespace explicitly selected for a batch operation.")
 
@@ -894,13 +906,12 @@ DESCRIBE is boolean to describe instead of get resource details"
          (ctx kubel-context)
          (ns (kubel--effective-namespace))
          (res kubel-resource)
-         (process-name (format "kubel - %s - %s" name resource))
          (callback (lambda ()
                      (set-buffer-modified-p nil)
                      (goto-char (point-min)))))
     (if describe
-        (kubel--exec-async process-name (list "describe" name resource) nil callback)
-      (kubel--exec-async process-name (list "get" name "-o" kubel-output resource) nil callback))
+        (kubel--run-object-action 'describe resource nil nil callback name)
+      (kubel--run-object-action 'edit resource (list "-o" kubel-output) nil callback name))
     (when (string-equal kubel-output "yaml")
       (kubel-yaml-editing-mode)
       (setq kubel-context ctx)
@@ -912,12 +923,12 @@ DESCRIBE is boolean to describe instead of get resource details"
 
 TYPE is the resource type.
 NAME is the resource name."
-  (let* ((typename (format "%s/%s" type name))
+  (kubel--ensure-action 'history type)
+  (let* ((typename (kubel--resource-target name type))
          (revision (car (split-string (kubel--select-rollout typename))))
-         (process-name (format "kubel - rollout - %s - %s" typename revision))
          (callback (goto-char (point-min))))
-    (kubel--exec-async process-name
-                 (list "rollout" "history" typename (format "--revision=%s" revision)) nil callback)))
+    (kubel--run-object-action 'history name
+                              (list (format "--revision=%s" revision)) nil callback type)))
 
 (defun kubel--list-rollout (typename)
   "Return a list of revisions with format '%number   %cause'.
@@ -936,7 +947,9 @@ TYPENAME is the resource type/name."
 
 (defun kubel--is-pod-view ()
   "Return non-nil if this is the pod view."
-  (equal (capitalize kubel-resource) "Pods"))
+  (or (equal (capitalize kubel-resource) "Pods")
+      (equal (plist-get (and kubel-capability-checks
+                            (kubel--capability-resource)) :resource) "pods")))
 
 (defun kubel--is-deployment-view ()
   "Return non-nil if this is a deployment view."
@@ -1023,7 +1036,6 @@ Allows simple apply of the changes made.
          (ctx kubel-context)
          (ns (kubel--effective-namespace))
          (res kubel-resource)
-         (process-name (format "kubel - %s - %s" kubel-resource resource))
          (callback (lambda ()
                      (setq kubel-context ctx)
                      (setq kubel-namespace ns)
@@ -1031,8 +1043,8 @@ Allows simple apply of the changes made.
                      (set-buffer-modified-p nil)
                      (goto-char (point-min)))))
     (if describe
-        (kubel--exec-async process-name (list "describe" kubel-resource (kubel--get-resource-under-cursor)) t callback)
-      (kubel--exec-async process-name (list "get" kubel-resource (kubel--get-resource-under-cursor) "-o" kubel-output) t callback))))
+        (kubel--run-object-action 'describe resource nil t callback)
+      (kubel--run-object-action 'details resource (list "-o" kubel-output) t callback))))
 
 (defun kubel--default-tail-arg (args)
   "Ugly function to make sure that there is at least the default tail.
@@ -1044,26 +1056,32 @@ ARGS is the arg list from transient."
     (append args (list (concat "--tail=" (format "%s" kubel-log-tail-n))))))
 
 (defun kubel-get-pod-logs (&optional args type)
-  "Get the last N logs of the pod under the cursor.
-
+  "Get logs for the selected objects.
 ARGS is the arguments list from transient.
-TYPE is containers or initContainers."
+TYPE is containers or initContainers.  Pod views prompt for a container;
+other views let kubectl select a pod and its default container.  Explicit
+init-container selection outside a pod view still prompts for a pod."
   (interactive
    (list (transient-args 'kubel-log-popup)))
-  (kubel--map-resources
-   (lambda (pod)
-     (let* ((type (or type "containers"))
-            (containers (kubel--get-containers pod type))
-            (container (if (equal (length containers) 1)
-                           (car containers)
-                         (completing-read "Select container: " containers)))
-            (process-name (format "kubel - logs - %s - %s" pod container)))
-       (kubel--exec-async process-name
-                          (append '("logs") (kubel--default-tail-arg args)
-                                  (list pod container)) t nil)))
-   (if (kubel--is-pod-view)
-       (or kubel--selected-items (list (tabulated-list-get-id)))
-     (list (kubel--select-resource "Pods")))))
+  (unless (equal type "initContainers") (kubel--ensure-action 'logs))
+  (let ((choose-pod (and (not (kubel--is-pod-view))
+                         (equal type "initContainers"))))
+    (kubel--map-resources
+     (lambda (name)
+       (let* ((pod-view (or choose-pod (kubel--is-pod-view)))
+              (containers (when pod-view
+                            (kubel--get-containers name (or type "containers"))))
+              (container (when pod-view
+                           (if (equal (length containers) 1)
+                               (car containers)
+                             (completing-read "Select container: " containers)))))
+         (kubel--run-object-action
+          'logs name (append (kubel--default-tail-arg args)
+                             (when container (list "-c" container)))
+          t nil (when choose-pod "pods"))))
+     (if choose-pod
+         (list (kubel--select-resource "Pods"))
+       (or kubel--selected-items (list (tabulated-list-get-id)))))))
 
 (defun kubel-get-pod-logs--initContainer (&optional args)
   "Get the last N logs of the pod under the cursor.
@@ -1091,15 +1109,14 @@ ARGS is the arguments list from transient."
   (message "Resource name copied to kill-ring"))
 
 (defun kubel-copy-log-command ()
-  "Copy the streaming log command of the pod under the cursor."
+  "Copy the streaming log command of the object under the cursor."
   (interactive)
+  (kubel--ensure-action 'logs)
   (kill-new
    (format "%s logs -f --tail=%s %s"
            (kubel--get-command-prefix)
            kubel-log-tail-n
-           (if (kubel--is-pod-view)
-               (kubel--get-resource-under-cursor)
-             (kubel--select-resource "Pods"))))
+           (kubel--resource-target)))
   (message "Log command copied to kill-ring"))
 
 (defun kubel-copy-command-prefix ()
@@ -1632,21 +1649,13 @@ cached names or history.  Namespace and label caches are unaffected."
          '("yaml" "json" "wide" "custom-columns="))))
 
 (defun kubel-port-forward-pod (p)
-  "Port forward the pod or service at point to your local machine.
-In other resource views, prompt for a pod.
-
+  "Port forward the supported object at point to your local machine.
 P can be a single number or a localhost:remote port pair.  For a service,
 the remote port is its service port or port name."
   (interactive "sPort: ")
-  (let* ((port (if (string-match-p ":" p) p (format "%s:%s" p p)))
-         (target (cond
-                  ((member (downcase kubel-resource) '("services" "service" "svc"))
-                   (concat "service/" (kubel--get-resource-under-cursor)))
-                  ((kubel--is-pod-view)
-                   (kubel--get-resource-under-cursor))
-                  (t (kubel--select-resource "Pods"))))
-         (process-name (format "kubel - port-forward - %s:%s" target port)))
-    (kubel--exec-async process-name (list "port-forward" target port))))
+  (kubel--run-object-action
+   'port-forward (kubel--get-resource-under-cursor)
+   (list (if (string-match-p ":" p) p (format "%s:%s" p p)))))
 
 (defvar kubel--tramp-method-cache nil
   "Alist mapping (context . namespace) to TRAMP method names.
@@ -1785,37 +1794,28 @@ the variables `kubel-namespace' and `kubel-context', respectively."
   (let ((force (transient-args 'kubel-delete-popup)))
     (kubel--map-resources
      (lambda (name)
-       (kubel--exec-async
-        (format "kubel - delete %s - %s" kubel-resource name)
-        (append (list "delete" kubel-resource name)
-                (when force '("--force" "--grace-period=0")))))
+       (kubel--run-object-action
+        'delete name (when force '("--force" "--grace-period=0"))))
      (or kubel--selected-items (list (tabulated-list-get-id))))))
 
 (defun kubel-restart-deployment ()
-  "Restart selected deployments using `kubectl rollout restart'."
+  "Restart selected objects using `kubectl rollout restart'.
+Kubectl determines whether the resource supports restarting."
   (interactive)
   (kubel--map-resources
-   (lambda (deployment)
-     (kubel--exec-async (format "kubel - restart - %s" deployment)
-                        (list "rollout" "restart" (concat "deployment/" deployment))))
-   (if (kubel--is-deployment-view)
-       (or kubel--selected-items (list (tabulated-list-get-id)))
-     (list (kubel--select-resource "Deployments")))))
+   (lambda (name)
+     (kubel--run-object-action 'restart name nil))
+   (or kubel--selected-items (list (tabulated-list-get-id)))))
 
 (defalias 'kubel-jab-deployment #'kubel-restart-deployment)
 
 (defun kubel-scale-replicas (replicas)
-  "Scale resource replicas.
-
+  "Scale a supported resource, including custom resources exposing /scale.
 REPLICAS is the number of desired replicas."
-  (interactive (list (read-number "Replicas: ")))
-  (if (kubel--is-scalable)
-      (let* ((resource (kubel--get-resource-under-cursor))
-             (process-name (format "kubel:scale:%s/%s" kubel-resource resource)))
-        (kubel--exec-async process-name (list "scale" kubel-resource resource "--replicas" (number-to-string replicas))))
-    (message
-     "[%s] cannot be scaled.\nOnly these resources can be scaled: [deployment, replica set, replication controller, and stateful set]."
-     kubel-resource)))
+  (interactive (progn (kubel--ensure-action 'scale)
+                      (list (read-number "Replicas: "))))
+  (kubel--run-object-action 'scale (kubel--get-resource-under-cursor)
+                             (list "--replicas" (number-to-string replicas))))
 
 (defun kubel-set-filter (filter)
   "Set the pod filter.
@@ -1963,7 +1963,7 @@ When called interactively, prompts for a buffer belonging to kubel."
    ("-p" "Previous" "-p")
    ("-n" "Tail" "--tail=")]
   ["Actions"
-   ("l" "Tail pod logs" kubel-get-pod-logs)
+   ("l" "Tail object logs" kubel-get-pod-logs)
    ("i" "Tail initContainer logs" kubel-get-pod-logs--initContainer)
    ("L" "Tail by labels" kubel-get-logs-by-labels)])
 
@@ -1971,7 +1971,7 @@ When called interactively, prompts for a buffer belonging to kubel."
   "Kubel Copy Menu"
   ["Actions"
    ("c" "Copy resource name" kubel-copy-resource-name)
-   ("l" "Copy pod log command" kubel-copy-log-command)
+   ("l" "Copy object log command" kubel-copy-log-command)
    ("p" "Copy command prefix" kubel-copy-command-prefix)
    ("C" "Copy last command" kubel-copy-last-command)])
 
@@ -2233,6 +2233,9 @@ Composed with the existing minibuffer map, preserving other input bindings.")
     (with-current-buffer help-buffer
       (let ((inhibit-read-only t))
         (erase-buffer)
+        (when (plist-get scope :name)
+          (insert (format "Object: %s\nArguments may use {name}, {target}, {type}, {namespace}, {context}, {path}.\n\n"
+                          (plist-get scope :target))))
         (insert (if (string-empty-p help)
                     "No plugin help available. Enter arguments manually.\n" help))
         (goto-char (point-min)))
@@ -2261,7 +2264,8 @@ Composed with the existing minibuffer map, preserving other input bindings.")
       (when (and (window-live-p help-window)
                  (eq (window-buffer help-window) help-buffer))
         (quit-window nil help-window)))
-    (setq args (mapcar #'car (kubel--plugin-words input))
+    (setq args (kubel--expand-object-arguments
+                (mapcar #'car (kubel--plugin-words input)) scope)
           command (kubel--plugin-command plugin args help scope))
     (when (yes-or-no-p
            (format "Run %s? " (mapconcat #'shell-quote-argument command " ")))
@@ -2269,13 +2273,14 @@ Composed with the existing minibuffer map, preserving other input bindings.")
        (concat "kubel-plugin-" (string-join plugin "-"))
        (append plugin args) t nil command))))
 
-(defun kubel--plugin-ready (origin token plugins errors)
+(defun kubel--plugin-ready (origin token plugins errors &optional captured-scope)
   "Offer discovered PLUGINS in ORIGIN if request TOKEN is still current.
-ERRORS explains a discovery failure when no plugins could be found."
+ERRORS explains a discovery failure when no plugins could be found.
+CAPTURED-SCOPE freezes the object and execution settings before discovery."
   (when (and (buffer-live-p origin)
              (with-current-buffer origin (eq token kubel--plugin-prompt-token)))
     (if (active-minibuffer-window)
-        (run-at-time 0.1 nil #'kubel--plugin-ready origin token plugins errors)
+        (run-at-time 0.1 nil #'kubel--plugin-ready origin token plugins errors captured-scope)
       (with-current-buffer origin
         (if (null plugins)
             (progn
@@ -2284,17 +2289,19 @@ ERRORS explains a discovery failure when no plugins could be found."
                        (if (string-empty-p errors) " on PATH"
                          (concat ": " (string-trim errors)))))
           (pop-to-buffer-same-window origin)
-          (let* ((choices (mapcar (lambda (path) (cons (string-join path " ") path)) plugins))
+          (let* ((scope (or captured-scope (kubel--capture-object-scope t)))
+                 (choices (mapcar (lambda (path) (cons (string-join path " ") path)) plugins))
                  (plugin (cdr (assoc (completing-read "Kubectl plugin: " choices nil t
                                                       nil 'kubel-plugin-history)
-                                     choices)))
-                 (scope (list :context kubel-context
-                              :namespace (kubel--effective-namespace))))
-            (kubel--plugin-query
-             (append (list kubel-kubectl) plugin '("--help")) origin
-             (lambda (_status help _errors)
-               (run-at-time 0 nil #'kubel--plugin-arguments-ready
-                            origin token plugin help scope)))))))))
+                                     choices))))
+            (kubel--call-with-object-scope
+             scope
+             (lambda ()
+               (kubel--plugin-query
+                (append (list kubel-kubectl) plugin '("--help")) origin
+                (lambda (_status help _errors)
+                  (run-at-time 0 nil #'kubel--plugin-arguments-ready
+                               origin token plugin help scope)))))))))))
 
 (defun kubel--plugin-arguments-ready (origin token plugin help scope)
   "Prompt for PLUGIN arguments in ORIGIN once no minibuffer is active.
@@ -2307,45 +2314,54 @@ TOKEN guards stale requests; HELP and SCOPE belong to the selected plugin."
       (with-current-buffer origin
         (setq kubel--plugin-prompt-token nil)
         (pop-to-buffer-same-window origin)
-        (kubel--plugin-prompt plugin help scope)))))
+        (if (plist-get scope :type)
+            (kubel--call-with-object-scope
+             scope (lambda () (kubel--plugin-prompt plugin help scope)))
+          (kubel--plugin-prompt plugin help scope))))))
 
 ;;;###autoload
-(defun kubel-run-plugin ()
+(defun kubel-run-plugin (&optional scope)
   "Discover installed kubectl plugins and launch one asynchronously.
-Discovery runs on every invocation, in this buffer's execution environment
+Discovery runs on every invocation in this buffer's execution environment
 (including TRAMP), without running plugin executables.  Only the selected
 plugin is queried for help.  TAB requests asynchronous argument completion;
 if necessary press TAB again after the query finishes.  Manual arguments
-always work.  Preview and confirm the command before running it."
+always work.  Preview and confirm the command before running it.
+Arguments may use object placeholders such as {name} or {target} when a row
+is selected.  SCOPE optionally supplies a previously captured object."
   (interactive)
-  (let ((origin (current-buffer)) (token (list 'plugin-prompt)))
+  (let ((origin (current-buffer)) (token (list 'plugin-prompt))
+        (scope (or scope (kubel--capture-object-scope t))))
     (setq kubel--plugin-prompt-token token)
-    (kubel--plugin-query
-     (list kubel-kubectl "plugin" "list") origin
-     (lambda (_status output errors)
-       ;; kubectl can return nonzero for duplicate/invalid plugins while
-       ;; still listing usable plugins.  Preserve those candidates.
-       (let ((plugins (kubel--plugin-names output)))
-         (run-at-time 0 nil #'kubel--plugin-ready origin token plugins errors))))))
+    (kubel--call-with-object-scope
+     scope
+     (lambda ()
+       (kubel--plugin-query
+        (list kubel-kubectl "plugin" "list") origin
+        (lambda (_status output errors)
+          ;; Nonzero status can still accompany usable plugins.
+          (let ((plugins (kubel--plugin-names output)))
+            (run-at-time 0 nil #'kubel--plugin-ready
+                         origin token plugins errors scope))))))))
 
 (transient-define-prefix kubel-help-popup ()
   "Kubel Menu"
   [["Actions"
     ;; global
-    ("RET" "Resource details" kubel-describe-popup)
+    ("RET" "Resource details" kubel-describe-popup :inapt-if (lambda () (not (kubel--action-enabled-p 'details))))
     ("E" "Quick edit" kubel-quick-edit)
     ("g" "Refresh" kubel-refresh)
     ("G" "Auto refresh" kubel-auto-refresh-mode)
     ("A" "All namespaces" kubel-toggle-all-namespaces)
     ("b" "Buffers" kubel-switch-to-buffer)
-    ("k" "Delete" kubel-delete-popup)
-    ("r" "Rollout" kubel-rollout-history)]
+    ("k" "Delete" kubel-delete-popup :inapt-if (lambda () (not (kubel--action-enabled-p 'delete))))
+    ("r" "Rollout" kubel-rollout-history :inapt-if (lambda () (not (kubel--action-enabled-p 'history))))]
    ["" ;; based on current view
-    ("p" "Port forward" kubel-port-forward-pod)
-    ("l" "Logs" kubel-log-popup)
+    ("p" "Port forward" kubel-port-forward-pod :inapt-if (lambda () (not (kubel--action-enabled-p 'port-forward))))
+    ("l" "Logs" kubel-log-popup :inapt-if (lambda () (not (kubel--action-enabled-p 'logs))))
     ("e" "Exec" kubel-exec-popup)
-    ("j" "Restart deployment" kubel-restart-deployment)
-    ("S" "Scale replicas" kubel-scale-replicas)]
+    ("j" "Restart workload" kubel-restart-deployment :inapt-if (lambda () (not (kubel--action-enabled-p 'restart))))
+    ("S" "Scale replicas" kubel-scale-replicas :inapt-if (lambda () (not (kubel--action-enabled-p 'scale))))]
    ["Settings"
     ("C" "Set context" kubel-set-context)
     ("n" "Set namespace" kubel-set-namespace)
@@ -2366,7 +2382,12 @@ always work.  Preview and confirm the command before running it."
    ["Utilities"
     ("c" "Copy to clipboad..." kubel-copy-popup)
     ("$" "Show Process buffer" kubel-show-process-buffer)
-    ("P" "Run kubectl plugin" kubel-run-plugin)]])
+    ("P" "Run kubectl plugin" kubel-run-plugin)
+    ("i" "Inspect capabilities" kubel-inspect-capabilities)
+    ("o" "Ad hoc object command" kubel-run-object-command)]]
+  (interactive)
+  (kubel--refresh-capabilities)
+  (transient-setup 'kubel-help-popup))
 
 ;; mode map
 (defvar kubel-mode-map
@@ -2413,6 +2434,10 @@ always work.  Preview and confirm the command before running it."
 
     map)
   "Keymap for `kubel-mode'.")
+
+;; Also install these when reloading an already initialized mode map.
+(define-key kubel-mode-map (kbd "C-c i") #'kubel-inspect-capabilities)
+(define-key kubel-mode-map (kbd "C-c o") #'kubel-run-object-command)
 
 (defcustom kubel-auto-refresh-interval 1
   "Seconds to wait after a resource-list request completes before refreshing.
