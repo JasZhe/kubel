@@ -24,6 +24,7 @@ We now support managing pretty much any resource!
 - port forward a pod to your localhost
 - exec into a pod using tramp
 - quick run shell-command
+- discover and launch installed kubectl plugins
 - scale replicas
 - multiple kubel buffers, each one with different context, namespace, and resource.
 
@@ -134,6 +135,63 @@ Quick edit also uses cached resource-type candidates; fetching individual
 resource names after choosing a type still uses the existing lookup.
 
 
+### Kubectl plugins
+
+Press `P` (also in the normal and Evil help menus), or run
+`M-x kubel-run-plugin`. Kubel asynchronously runs `kubectl plugin list` each
+time you open the launcher, so newly installed plugins appear without restarting
+Emacs. Discovery uses the same execution environment as your Kubel session:
+local plugins for local sessions and remote plugins for TRAMP sessions. It does
+not run plugin executables during discovery.
+
+Choose a plugin, then enter its subcommand and arguments. For example, select
+`cnpg`, then enter `destroy matrix-db 1`. The selected plugin's `--help` appears
+in `*kubel-plugin-help*`. Quoted arguments (single or double quotes), empty
+arguments, and backslash escapes are supported. Arguments are passed directly
+as argv: shell expansion, pipelines, and redirection are not performed.
+
+While entering arguments, scroll help without leaving the minibuffer:
+
+| Key | Action |
+| --- | --- |
+| `M-n` / `M-p` | Scroll help forward/back three lines |
+| `C-v` / `M-v` | Scroll help forward/back a page |
+
+These bindings target the help window specifically, including side windows
+created by Doom popup rules. Other input bindings remain available; use the
+up/down arrows for argument history. Customize `kubel-plugin-arguments-map`
+to change the bindings. A help header shows the scrolling shortcuts.
+The help window closes when the argument prompt exits, including cancellation
+with `C-g` or `abort-recursive-edit`. The help buffer remains available to reopen.
+
+Press `TAB` in the argument prompt to request asynchronous completion. Kubel
+uses kubectl's plugin completion protocol (`kubectl_complete-PLUGIN` helpers)
+where available, falling back to parsing conventional command and flag names
+from `--help`. The first `TAB` starts the query; press `TAB` again when it
+finishes. Nested subcommands are queried on demand. Unusual help formats or
+plugins without completion can always be used by typing arguments manually.
+Discovery, help, and completion queries time out after
+`kubel-plugin-query-timeout` seconds (default: 5).
+
+When the plugin advertises `--context` or `--namespace` in its help, Kubel adds
+those flags from the current session (or the selected row's namespace in an
+all-namespaces view). Explicit scope flags take precedence. Plugins that do not
+advertise these flags receive none; check the command preview rather than
+assuming they use the session's scope. Set
+`kubel-plugin-inherit-context-namespace` to nil to disable automatic flags.
+Selectors and the all-namespaces listing toggle are never added automatically.
+
+Kubel previews the exact command and asks for confirmation for every plugin
+invocation, since plugins do not expose a standard description of destructive
+operations. It then runs asynchronously with the usual activity indicator,
+process log, and output buffer. Stderr is included in the output at completion,
+including on success. This launcher is for noninteractive commands; commands
+requiring terminal input should be run in a shell or terminal instead.
+
+Plugin discovery does not infer resource-specific workflows: for example,
+`cnpg destroy` still requires the cluster name and instance number. Kubel does
+not install plugins or execute metadata queries against unselected plugins.
+
 To programmatically open a session for a specific context/namespace/resource, call `kubel-open` from elisp
 
 ```lisp
@@ -154,6 +212,7 @@ C-u enter => describe resource
 h => help popup
 ? => help popup
 ! => quick run shell-command
+P => discover and run a kubectl plugin
 E => quick edit any resource
 g => refresh
 C-c C-r => toggle automatic refresh

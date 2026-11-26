@@ -111,7 +111,8 @@
     ("U" "Unmark all items" kubel-unmark-all)]
    ["Utilities"
     ("c" "Copy to clipboad..." kubel-copy-popup)
-    ("$" "Show Process buffer" kubel-show-process-buffer)]])
+    ("$" "Show Process buffer" kubel-show-process-buffer)
+    ("P" "Run kubectl plugin" kubel-run-plugin)]])
 
 (evil-set-initial-state 'kubel-mode 'motion)
 
@@ -142,6 +143,7 @@
   (kbd "$") #'evil-end-of-line
   (kbd "q") #'kill-current-buffer
   (kbd "C-c C-p") #'kubel-show-process-buffer
+  (kbd "P") #'kubel-run-plugin
   (kbd "p") #'kubel-port-forward-pod
   (kbd "l") #'kubel-log-popup
   (kbd "c") #'kubel-copy-popup

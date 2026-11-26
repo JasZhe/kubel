@@ -716,9 +716,10 @@ NAME is the buffer name."
   "Return the error buffer name for the PROCESS-NAME."
   (format "*%s:err*" process-name))
 
-(defun kubel--sentinel (callback origin error-buffer)
+(defun kubel--sentinel (callback origin error-buffer &optional show-stderr)
   "Return a sentinel for an async command started in ORIGIN.
-Call CALLBACK in the output buffer on success and clean up ERROR-BUFFER."
+Call CALLBACK in the output buffer on success and clean up ERROR-BUFFER.
+SHOW-STDERR also appends stderr to output on completion, even on success."
   (lambda (process _event)
     (when (memq (process-status process) '(exit signal))
       (kubel--activity-stop process)
@@ -730,6 +731,10 @@ Call CALLBACK in the output buffer on success and clean up ERROR-BUFFER."
              (format "[%s]\nexit-code: %s" (process-name process) exit-status))
             (when (buffer-live-p target)
               (with-current-buffer target
+                (when (and show-stderr (buffer-live-p error-buffer))
+                  (let ((inhibit-read-only t))
+                    (goto-char (point-max))
+                    (insert (with-current-buffer error-buffer (buffer-string)))))
                 (if (and (eq (process-status process) 'exit) (zerop exit-status))
                     (progn
                       (kubel--clear-header-error)
@@ -741,18 +746,20 @@ Call CALLBACK in the output buffer on success and clean up ERROR-BUFFER."
         (when (buffer-live-p error-buffer)
           (kill-buffer error-buffer))))))
 
-(defun kubel--exec-async (process-name args &optional readonly callback)
+(defun kubel--exec-async (process-name args &optional readonly callback command)
   "Run kubectl asynchronously with ARGS, showing output in a buffer.
 
 PROCESS-NAME identifies the process, defaulting to `kubel-command'.
 CALLBACK is called in the output buffer when the command succeeds.
-READONLY enables `view-mode'.  Show activity in the source and output buffers."
+READONLY enables `view-mode'.  Show activity in the source and output buffers.
+COMMAND, when non-nil, is the complete argv, without automatic kubectl flags."
   (when (equal process-name "")
     (setq process-name "kubel-command"))
   (let* ((origin (current-buffer))
          (buffer-name (format "*kubel-resource:%s:%s:%s*" kubel-context (kubel--effective-namespace) (string-join args "_")))
          (error-buffer (generate-new-buffer (kubel--process-error-buffer process-name)))
-         (cmd (append (list kubel-kubectl) (kubel--get-context-namespace) args))
+         (cmd (or command
+                  (append (list kubel-kubectl) (kubel--get-context-namespace) args)))
          process)
     (when (get-buffer buffer-name)
       (kill-buffer buffer-name))
@@ -761,7 +768,7 @@ READONLY enables `view-mode'.  Show activity in the source and output buffers."
         (setq process
               (make-process :name process-name
                             :buffer buffer-name
-                            :sentinel (kubel--sentinel callback origin error-buffer)
+                            :sentinel (kubel--sentinel callback origin error-buffer command)
                             :file-handler t
                             :stderr error-buffer
                             :command cmd))
@@ -1977,6 +1984,345 @@ When called interactively, prompts for a buffer belonging to kubel."
   ["Actions"
    ("RET" "Describe" kubel-get-resource-details)])
 
+;;; Kubectl plugins
+
+(defcustom kubel-plugin-query-timeout 5
+  "Seconds allowed for plugin discovery, help, or completion queries."
+  :type 'number
+  :group 'kubel)
+
+(defcustom kubel-plugin-inherit-context-namespace t
+  "Pass Kubel's scope flags when advertised in the plugin's help.
+Plugins need not accept Kubernetes flags.  When nil, never add them.
+Explicit context, namespace, or all-namespaces arguments take precedence."
+  :type 'boolean
+  :group 'kubel)
+
+(defvar kubel-plugin-history nil
+  "History of selected kubectl plugins.")
+(defvar kubel-plugin-arguments-history nil
+  "History of plugin argument strings.")
+(defvar-local kubel--plugin-prompt-token nil
+  "Identity of the pending plugin launcher request.")
+
+(defun kubel--plugin-query (command origin callback)
+  "Run metadata COMMAND asynchronously in ORIGIN, then call CALLBACK.
+Bound the request by `kubel-plugin-query-timeout'."
+  (let (timer)
+    (let ((process
+           (kubel--completion-exec
+            command origin "plugin discovery"
+            (lambda (status output errors)
+              (when timer (cancel-timer timer))
+              (funcall callback status output errors)))))
+      (when (process-live-p process)
+        (setq timer (run-at-time kubel-plugin-query-timeout nil
+                                 (lambda ()
+                                   (when (process-live-p process)
+                                     (delete-process process))))))
+      process)))
+
+(defun kubel--plugin-names (output)
+  "Extract plugin command paths from kubectl plugin list OUTPUT.
+Keep PATH precedence and ignore headings and warnings.  In executable names,
+hyphens delimit subcommands and underscores stand for literal hyphens."
+  (delete-dups
+   (delq nil
+         (mapcar
+          (lambda (line)
+            (let ((path (string-trim line)))
+              (when (and (or (file-name-absolute-p path)
+                             (string-match-p "\\`[[:alpha:]]:[/\\\\]" path))
+                         (string-match
+                          "\\`kubectl-\\([^[:space:]]+\\)\\'"
+                          (file-name-nondirectory path)))
+                (mapcar (lambda (part)
+                          (replace-regexp-in-string "_" "-" part t t))
+                        (split-string (match-string 1 (file-name-nondirectory path))
+                                      "-" t)))))
+          (split-string output "\n" t)))))
+
+(defun kubel--plugin-help-candidates (output)
+  "Extract command names and long flags from conventional --help OUTPUT.
+This is a fallback, not a command schema; manual arguments always work."
+  (let (candidates)
+    (dolist (line (split-string output "\n"))
+      (cond
+       ((string-match "^  \\([[:alnum:]][[:alnum:]_-]*\\)[ \t]\\{2,\\}[^ \t]" line)
+        (push (match-string 1 line) candidates))
+       ((string-match "^[ \t]+\\(?:-[[:alnum:]],?[ \t]+\\)?\\(--[[:alnum:]][[:alnum:]-]*\\)" line)
+        (push (match-string 1 line) candidates))))
+    (delete-dups (nreverse candidates))))
+
+(defun kubel--plugin-completion-candidates (output)
+  "Read kubectl's Cobra completion OUTPUT, ignoring descriptions/directives.
+Return nil for error or file/directory filtering directives."
+  (let* ((lines (split-string (string-trim-right output) "\n" t))
+         (last (car (last lines))))
+    (when (and last (string-match "\\`:\\([0-9]+\\)\\'" last)
+               (zerop (logand (string-to-number (match-string 1 last)) 25)))
+      (delete-dups
+       (mapcar (lambda (line) (car (split-string line "\t")))
+               (butlast lines))))))
+
+(defun kubel--plugin-words (input &optional partial)
+  "Parse INPUT into (VALUE START END) words without shell expansion.
+Support single/double quotes and backslash escaping.  PARTIAL permits an
+unfinished quote or escape while completing.  Never evaluate shell syntax."
+  (let ((i 0) (length (length input)) words)
+    (while (< i length)
+      (if (memq (aref input i) '(?\s ?\t ?\n))
+          (setq i (1+ i))
+        (let ((start i) quote chars)
+          (while (and (< i length)
+                      (or quote (not (memq (aref input i) '(?\s ?\t ?\n)))))
+            (let ((char (aref input i)))
+              (cond
+               ((and (= char ?\\) (not (eq quote ?\')))
+                (setq i (1+ i))
+                (if (< i length)
+                    (push (aref input i) chars)
+                  (unless partial (user-error "Trailing backslash in arguments"))))
+               ((eq char quote) (setq quote nil))
+               ((and (not quote) (memq char '(?\' ?\"))) (setq quote char))
+               (t (push char chars))))
+            (setq i (1+ i)))
+          (when (and quote (not partial))
+            (user-error "Unclosed quote in arguments"))
+          (push (list (apply #'string (nreverse chars)) start i) words))))
+    (nreverse words)))
+
+(defun kubel--plugin-scope-args (help scope args)
+  "Select supported flags from SCOPE using HELP and explicit ARGS.
+SCOPE is a plist with :context and :namespace captured in the source buffer."
+  (when kubel-plugin-inherit-context-namespace
+    (let* ((separator (member "--" args))
+           (options (if separator (butlast args (length separator)) args)))
+      (append
+       (when (and (plist-get scope :context)
+                  (not (string-empty-p (plist-get scope :context)))
+                  (string-match-p "^[ \t]+--context[ =\t]" help)
+                  (not (seq-some (lambda (arg)
+                                   (string-match-p "\\`--context\\(?:=\\|\\'\\)" arg)) options)))
+         (list "--context" (plist-get scope :context)))
+       (when (and (plist-get scope :namespace)
+                  (not (string-empty-p (plist-get scope :namespace)))
+                  (string-match-p "^[ \t]+\\(?:-n,[ \t]+\\)?--namespace[ =\t]" help)
+                  (not (seq-some (lambda (arg)
+                                   (string-match-p
+                                    "\\`\\(?:--namespace\\(?:=\\|\\'\\)\\|-n.?.*\\|-A\\|--all-namespaces\\(?:=\\|\\'\\)\\)" arg))
+                                 options)))
+         (list "--namespace" (plist-get scope :namespace)))))))
+
+(defun kubel--plugin-command (plugin args help scope)
+  "Build argv for PLUGIN and ARGS using HELP and captured SCOPE.
+Place supported scope flags after the plugin path, before any -- separator."
+  (let* ((flags (kubel--plugin-scope-args help scope args))
+         (separator (member "--" args))
+         (prefix (if separator (butlast args (length separator)) args)))
+    (append (list kubel-kubectl) plugin prefix flags separator)))
+
+(defun kubel--plugin-completions (input plugin help scope cache origin)
+  "Complete argument INPUT for PLUGIN, asynchronously filling CACHE.
+Use kubectl's completion protocol first, then conventional help.  HELP and
+SCOPE describe the plugin.  Queries run in the originating buffer ORIGIN."
+  (let* ((words (kubel--plugin-words input t))
+         (last (car (last words)))
+         (new-word (or (null last) (< (nth 2 last) (length input))))
+         (prefix (if new-word words (butlast words)))
+         (start (if new-word (length input) (nth 1 last)))
+         (fragment (if new-word "" (car last)))
+         (entry (gethash input cache 'missing)))
+    (when (and (eq entry 'missing) (buffer-live-p origin))
+      (puthash input 'pending cache)
+      (with-current-buffer origin
+        (let ((flags (kubel--plugin-scope-args help scope
+                                             (mapcar #'car words))))
+          (kubel--plugin-query
+           (append (list kubel-kubectl "__complete") plugin flags
+                   (mapcar #'car prefix) (list fragment))
+           origin
+           (lambda (status output _errors)
+             (let ((names (and (eq status 0)
+                               (kubel--plugin-completion-candidates output))))
+               (if names
+                   (puthash input names cache)
+                 (when (buffer-live-p origin)
+                   (with-current-buffer origin
+                     ;; Stop before flags (especially --), so --help remains
+                     ;; a flag rather than becoming a positional argument.
+                     (let ((path (seq-take-while
+                                  (lambda (word) (not (string-prefix-p "-" word)))
+                                  (mapcar #'car prefix))))
+                       (kubel--plugin-query
+                        (append (list kubel-kubectl) plugin flags path '("--help"))
+                        origin
+                        (lambda (code body _err)
+                          (puthash input
+                                   (and (eq code 0)
+                                        (kubel--plugin-help-candidates body)) cache))))))))))))
+      (message "Fetching plugin completions; press TAB again when ready"))
+    (let ((names (gethash input cache)))
+      (when (listp names)
+        (mapcar (lambda (name)
+                  (concat (substring input 0 start)
+                          (if (string-match-p "[[:space:]'\"\\\\]" name)
+                              (prin1-to-string name) name)))
+                names)))))
+
+(defvar-local kubel--plugin-help-window nil
+  "Help window targeted by scrolling in the plugin argument minibuffer.")
+
+(defvar-local kubel--plugin-help-buffer nil
+  "Help buffer expected in `kubel--plugin-help-window'.")
+
+(defun kubel--plugin-scroll-help (down lines)
+  "Scroll plugin help DOWN or up by LINES without changing input focus.
+When LINES is nil, scroll a page.  DOWN means toward the start of help."
+  (unless (and (window-live-p kubel--plugin-help-window)
+               (eq (window-buffer kubel--plugin-help-window)
+                   kubel--plugin-help-buffer))
+    (user-error "The plugin help window is no longer visible"))
+  (let* ((window kubel--plugin-help-window)
+         (amount (or lines (max 1 (- (window-body-height window)
+                                     next-screen-context-lines)))))
+    (with-current-buffer (window-buffer window)
+      (save-excursion
+        (goto-char (window-start window))
+        (vertical-motion (if down (- amount) amount) window)
+        (set-window-start window (point))
+        (set-window-point window (point))))))
+
+(defun kubel-plugin-scroll-help-up (&optional lines)
+  "Scroll plugin help forward a page, or LINES, keeping argument input active."
+  (interactive "P")
+  (kubel--plugin-scroll-help nil (and lines (prefix-numeric-value lines))))
+
+(defun kubel-plugin-scroll-help-down (&optional lines)
+  "Scroll plugin help back a page, or LINES, keeping argument input active."
+  (interactive "P")
+  (kubel--plugin-scroll-help t (and lines (prefix-numeric-value lines))))
+
+(defvar kubel-plugin-arguments-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "TAB") #'completion-at-point)
+    (define-key map (kbd "C-v") #'kubel-plugin-scroll-help-up)
+    (define-key map (kbd "M-v") #'kubel-plugin-scroll-help-down)
+    (define-key map (kbd "M-n")
+                (lambda () (interactive) (kubel-plugin-scroll-help-up 3)))
+    (define-key map (kbd "M-p")
+                (lambda () (interactive) (kubel-plugin-scroll-help-down 3)))
+    map)
+  "Extra minibuffer bindings for plugin arguments and help scrolling.
+Composed with the existing minibuffer map, preserving other input bindings.")
+
+(defun kubel--plugin-prompt (plugin help scope)
+  "Read arguments for PLUGIN with HELP and captured SCOPE, then launch it."
+  (let* ((origin (current-buffer))
+         (cache (make-hash-table :test #'equal))
+         (table (completion-table-dynamic
+                 (lambda (input)
+                   (kubel--plugin-completions input plugin help scope cache origin))))
+         (help-buffer (get-buffer-create "*kubel-plugin-help*"))
+         help-window input args command)
+    (with-current-buffer help-buffer
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (if (string-empty-p help)
+                    "No plugin help available. Enter arguments manually.\n" help))
+        (goto-char (point-min)))
+      (view-mode 1)
+      (setq-local header-line-format
+                  " Plugin help: M-n/M-p scroll lines; C-v/M-v scroll pages"))
+    (setq help-window (display-buffer help-buffer))
+    (unwind-protect
+        (setq input
+              (minibuffer-with-setup-hook
+                  (lambda ()
+                    (use-local-map
+                     (make-composed-keymap kubel-plugin-arguments-map
+                                           (current-local-map)))
+                    (setq-local kubel--plugin-help-window help-window)
+                    (setq-local kubel--plugin-help-buffer help-buffer)
+                    (setq-local minibuffer-scroll-window help-window)
+                    (add-hook 'completion-at-point-functions
+                              (lambda ()
+                                (list (minibuffer-prompt-end) (point-max) table
+                                      :exclusive 'no)) nil t))
+                (read-from-minibuffer
+                 (format "kubectl %s arguments (TAB completes; C-v/M-v help): "
+                         (string-join plugin " "))
+                 nil nil nil 'kubel-plugin-arguments-history)))
+      (when (and (window-live-p help-window)
+                 (eq (window-buffer help-window) help-buffer))
+        (quit-window nil help-window)))
+    (setq args (mapcar #'car (kubel--plugin-words input))
+          command (kubel--plugin-command plugin args help scope))
+    (when (yes-or-no-p
+           (format "Run %s? " (mapconcat #'shell-quote-argument command " ")))
+      (kubel--exec-async
+       (concat "kubel-plugin-" (string-join plugin "-"))
+       (append plugin args) t nil command))))
+
+(defun kubel--plugin-ready (origin token plugins errors)
+  "Offer discovered PLUGINS in ORIGIN if request TOKEN is still current.
+ERRORS explains a discovery failure when no plugins could be found."
+  (when (and (buffer-live-p origin)
+             (with-current-buffer origin (eq token kubel--plugin-prompt-token)))
+    (if (active-minibuffer-window)
+        (run-at-time 0.1 nil #'kubel--plugin-ready origin token plugins errors)
+      (with-current-buffer origin
+        (if (null plugins)
+            (progn
+              (setq kubel--plugin-prompt-token nil)
+              (message "No kubectl plugins found%s"
+                       (if (string-empty-p errors) " on PATH"
+                         (concat ": " (string-trim errors)))))
+          (pop-to-buffer-same-window origin)
+          (let* ((choices (mapcar (lambda (path) (cons (string-join path " ") path)) plugins))
+                 (plugin (cdr (assoc (completing-read "Kubectl plugin: " choices nil t
+                                                      nil 'kubel-plugin-history)
+                                     choices)))
+                 (scope (list :context kubel-context
+                              :namespace (kubel--effective-namespace))))
+            (kubel--plugin-query
+             (append (list kubel-kubectl) plugin '("--help")) origin
+             (lambda (_status help _errors)
+               (run-at-time 0 nil #'kubel--plugin-arguments-ready
+                            origin token plugin help scope)))))))))
+
+(defun kubel--plugin-arguments-ready (origin token plugin help scope)
+  "Prompt for PLUGIN arguments in ORIGIN once no minibuffer is active.
+TOKEN guards stale requests; HELP and SCOPE belong to the selected plugin."
+  (when (and (buffer-live-p origin)
+             (with-current-buffer origin (eq token kubel--plugin-prompt-token)))
+    (if (active-minibuffer-window)
+        (run-at-time 0.1 nil #'kubel--plugin-arguments-ready
+                     origin token plugin help scope)
+      (with-current-buffer origin
+        (setq kubel--plugin-prompt-token nil)
+        (pop-to-buffer-same-window origin)
+        (kubel--plugin-prompt plugin help scope)))))
+
+;;;###autoload
+(defun kubel-run-plugin ()
+  "Discover installed kubectl plugins and launch one asynchronously.
+Discovery runs on every invocation, in this buffer's execution environment
+(including TRAMP), without running plugin executables.  Only the selected
+plugin is queried for help.  TAB requests asynchronous argument completion;
+if necessary press TAB again after the query finishes.  Manual arguments
+always work.  Preview and confirm the command before running it."
+  (interactive)
+  (let ((origin (current-buffer)) (token (list 'plugin-prompt)))
+    (setq kubel--plugin-prompt-token token)
+    (kubel--plugin-query
+     (list kubel-kubectl "plugin" "list") origin
+     (lambda (_status output errors)
+       ;; kubectl can return nonzero for duplicate/invalid plugins while
+       ;; still listing usable plugins.  Preserve those candidates.
+       (let ((plugins (kubel--plugin-names output)))
+         (run-at-time 0 nil #'kubel--plugin-ready origin token plugins errors))))))
+
 (transient-define-prefix kubel-help-popup ()
   "Kubel Menu"
   [["Actions"
@@ -2014,7 +2360,8 @@ When called interactively, prompts for a buffer belonging to kubel."
     ("U" "Unmark all items" kubel-unmark-all)]
    ["Utilities"
     ("c" "Copy to clipboad..." kubel-copy-popup)
-    ("$" "Show Process buffer" kubel-show-process-buffer)]])
+    ("$" "Show Process buffer" kubel-show-process-buffer)
+    ("P" "Run kubectl plugin" kubel-run-plugin)]])
 
 ;; mode map
 (defvar kubel-mode-map
@@ -2042,6 +2389,7 @@ When called interactively, prompts for a buffer belonging to kubel."
     (define-key map (kbd "s") 'kubel-set-label-selector)
     (define-key map (kbd "b") 'kubel-switch-to-buffer)
     ;; based on view
+    (define-key map (kbd "P") #'kubel-run-plugin)
     (define-key map (kbd "p") 'kubel-port-forward-pod)
     (define-key map (kbd "S") 'kubel-scale-replicas)
     (define-key map (kbd "l") 'kubel-log-popup)
@@ -2138,6 +2486,7 @@ to finish first."
     (setq header-line-format kubel--activity-saved-header))
   (kubel--ensure-header-line)
   (setq kubel--resource-prompt-token nil
+        kubel--plugin-prompt-token nil
         kubel--namespace-prompt-token nil
         kubel--activity-saved-header nil
         kubel--refresh-process nil
